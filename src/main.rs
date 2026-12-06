@@ -11,7 +11,9 @@ mod player;
 mod project;
 mod rrpf;
 mod scene;
+mod shader;
 mod startup;
+mod t3d;
 mod theme;
 mod viewport;
 

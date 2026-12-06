@@ -21,7 +21,7 @@ use crate::scene::{
 };
 
 pub const MAGIC: [u8; 4] = *b"RRPF";
-pub const FORMAT_VERSION: u16 = 2;
+pub const FORMAT_VERSION: u16 = 3;
 
 #[derive(Clone, Debug)]
 pub struct ScriptAsset {
@@ -260,6 +260,9 @@ fn encode_scene(out: &mut Vec<u8>, scene: &Scene) {
         put_string(out, &actor.folder);
         put_string(out, &actor.mesh);
         put_string(out, &actor.texture);
+        put_f32(out, actor.intensity);
+        put_f32(out, actor.range);
+        put_string(out, &actor.material);
     }
     put_u32(out, scene.animations.len() as u32);
     for clip in &scene.animations {
@@ -278,6 +281,11 @@ fn encode_scene(out: &mut Vec<u8>, scene: &Scene) {
     }
     encode_sky(out, &scene.sky);
     encode_ui(out, &scene.ui);
+    put_u32(out, scene.materials.len() as u32);
+    for material in &scene.materials {
+        put_string(out, &material.name);
+        put_string(out, &material.source);
+    }
 }
 
 fn encode_sky(out: &mut Vec<u8>, sky: &SkySettings) {
@@ -339,6 +347,11 @@ fn decode_scene(reader: &mut Reader<'_>, version: u16) -> Result<Scene, String> 
         } else {
             (String::new(), String::new())
         };
+        let (intensity, range, material) = if version >= 3 {
+            (reader.f32()?, reader.f32()?, reader.string()?)
+        } else {
+            (0.0, 0.0, String::new())
+        };
         actors.push(Actor {
             id,
             name,
@@ -352,6 +365,9 @@ fn decode_scene(reader: &mut Reader<'_>, version: u16) -> Result<Scene, String> 
             folder,
             mesh,
             texture,
+            intensity,
+            range,
+            material,
         });
     }
     let clip_count = reader.u32()? as usize;
@@ -389,6 +405,18 @@ fn decode_scene(reader: &mut Reader<'_>, version: u16) -> Result<Scene, String> 
     } else {
         (SkySettings::default(), UiCanvas::default())
     };
+    let materials = if version >= 3 {
+        let count = reader.u32()? as usize;
+        let mut materials = Vec::with_capacity(count.min(4096));
+        for _ in 0..count {
+            let name = reader.string()?;
+            let source = reader.string()?;
+            materials.push(crate::shader::Material { name, source });
+        }
+        materials
+    } else {
+        crate::shader::default_materials()
+    };
     Ok(Scene {
         name,
         actors,
@@ -397,6 +425,7 @@ fn decode_scene(reader: &mut Reader<'_>, version: u16) -> Result<Scene, String> 
         animations,
         sky,
         ui,
+        materials,
     })
 }
 

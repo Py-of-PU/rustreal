@@ -52,8 +52,12 @@ impl RustrealApp {
                 let mut recent = RecentStore::load();
                 recent.touch(&project);
                 self.startup.refresh();
+                let note = project.map_import_note.clone();
                 let mut editor = EditorState::new(project);
                 editor.log(Severity::Note, format!("Opened {}", path.display()));
+                if let Some(note) = note {
+                    editor.log(Severity::Note, note);
+                }
                 self.editor = Some(editor);
                 self.screen = Screen::Editor;
             }

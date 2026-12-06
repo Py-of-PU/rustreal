@@ -82,13 +82,16 @@ fn setup(
             scale,
         };
 
+        if actor.kind == ActorKind::SkyLight || actor.kind.is_sky() {
+            continue;
+        }
         if actor.kind.is_light() {
             let (intensity, range) = match actor.kind {
-                ActorKind::DirectionalLight => (12_000.0, 0.0),
+                ActorKind::DirectionalLight | ActorKind::Sun => (12_000.0, 0.0),
                 ActorKind::SpotLight => (2_000_000.0, 40.0),
                 _ => (1_200_000.0, 25.0),
             };
-            if actor.kind == ActorKind::DirectionalLight {
+            if actor.kind.is_directional_light() {
                 commands.spawn((
                     DirectionalLight {
                         illuminance: intensity,
@@ -108,6 +111,9 @@ fn setup(
                     transform,
                 ));
             }
+            continue;
+        }
+        if !actor.kind.has_mesh() {
             continue;
         }
 
@@ -139,6 +145,8 @@ fn primitive_mesh(meshes: &mut Assets<Mesh>, kind: ActorKind) -> Handle<Mesh> {
             radius: 0.5,
             height: 1.0,
         }),
+        ActorKind::Cylinder => meshes.add(Cylinder::new(0.5, 1.0)),
+        ActorKind::Torus => meshes.add(Torus::new(0.18, 0.35)),
         ActorKind::Character => meshes.add(Capsule3d::new(0.35, 1.0)),
         ActorKind::Plane => meshes.add(Cuboid::new(1.0, 0.05, 1.0)),
         _ => meshes.add(Cuboid::new(1.0, 1.0, 1.0)),

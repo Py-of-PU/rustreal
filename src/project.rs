@@ -7,7 +7,7 @@ use crate::assets::{ImageAsset, MeshAsset, supported_image_extension, supported_
 use crate::cpp::Diagnostic;
 use crate::gvas::{self, Value};
 use crate::rrpf;
-use crate::scene::Scene;
+use crate::scene::{ActorKind, Scene, Vec3};
 
 pub const VERSION: &str = "0.0.0.1";
 pub const TEMPLATES: [&str; 3] = ["Blank", "Third Person", "Archviz"];
@@ -118,6 +118,37 @@ pub struct AssetEntry {
     pub exports: usize,
     pub engine: String,
     pub error: Option<String>,
+    /// Class of the first export: `World`, `StaticMesh`, `Texture2D`, `Blueprint`…
+    pub class: String,
+    /// Distinct classes found in the export table.
+    pub classes: Vec<String>,
+    /// Actor classes in a `.umap`, in export order.
+    pub actor_classes: Vec<String>,
+}
+
+impl AssetEntry {
+    pub fn is_map(&self) -> bool {
+        self.relative.to_ascii_lowercase().ends_with(".umap")
+            || self.class == "World"
+    }
+
+    pub fn class_summary(&self) -> String {
+        if self.is_map() {
+            let mut summary: Vec<String> = Vec::new();
+            for class in &self.actor_classes {
+                if !summary.contains(class) {
+                    summary.push(class.clone());
+                }
+            }
+            if summary.is_empty() {
+                self.class.clone()
+            } else {
+                summary.join(", ")
+            }
+        } else {
+            self.class.clone()
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -167,6 +198,8 @@ pub struct Project {
     pub meshes: Vec<MeshAsset>,
     /// Original `.uproject` JSON for imported Unreal projects, preserved on save.
     pub uproject_meta: Option<serde_json::Value>,
+    /// Message describing what the UASSET import produced, if anything.
+    pub map_import_note: Option<String>,
     pub dirty: bool,
 }
 
@@ -240,6 +273,7 @@ impl Project {
             images: Vec::new(),
             meshes: Vec::new(),
             uproject_meta: None,
+            map_import_note: None,
             dirty: false,
         };
 
@@ -320,6 +354,7 @@ impl Project {
             images: data.images,
             meshes: data.meshes,
             uproject_meta: None,
+            map_import_note: None,
             dirty: false,
         })
     }
@@ -359,6 +394,7 @@ impl Project {
             images: Vec::new(),
             meshes: Vec::new(),
             uproject_meta: Some(meta.clone()),
+            map_import_note: None,
             dirty: false,
         };
         project.load_scene();
@@ -366,6 +402,25 @@ impl Project {
         project.reload_assets();
         project.load_images();
         project.load_meshes();
+        if project.scene.actors.is_empty() {
+            if let Some(result) = project.import_map_actors() {
+                let mut note = format!(
+                    "Imported {} actors from the level (UASSET)",
+                    result.added
+                );
+                if !result.skipped.is_empty() {
+                    let skipped: Vec<String> = result
+                        .skipped
+                        .iter()
+                        .take(4)
+                        .map(|(class, count)| format!("{class}×{count}"))
+                        .collect();
+                    note.push_str(&format!("; not placeable: {}", skipped.join(", ")));
+                }
+                project.map_import_note = Some(note);
+                project.dirty = false;
+            }
+        }
         Ok(project)
     }
 
@@ -558,6 +613,31 @@ impl Project {
         let text = serde_json::to_string_pretty(&meta).map_err(|err| err.to_string())?;
         std::fs::write(target.join(format!("{}.uproject", self.name)), text)
             .map_err(|err| err.to_string())?;
+        std::fs::write(
+            target.join("Config").join("DefaultEngine.ini"),
+            crate::t3d::default_engine_ini(&self.name),
+        )
+        .map_err(|err| err.to_string())?;
+        std::fs::write(
+            target.join("Config").join("DefaultGame.ini"),
+            crate::t3d::default_game_ini(&self.name, &self.template),
+        )
+        .map_err(|err| err.to_string())?;
+
+        let level = crate::t3d::scene_to_t3d(&self.scene);
+        std::fs::write(
+            target
+                .join("Content")
+                .join("Maps")
+                .join(format!("{}.t3d", self.name)),
+            &level,
+        )
+        .map_err(|err| err.to_string())?;
+        std::fs::write(
+            target.join("README.md"),
+            export_readme(&self.name, self.scene.actors.len()),
+        )
+        .map_err(|err| err.to_string())?;
 
         for script in &self.scripts {
             let name = if script.name.ends_with(".cpp") {
@@ -900,45 +980,257 @@ fn collect_assets(root: &Path, dir: &Path, out: &mut Vec<AssetEntry>) {
             .strip_prefix(root)
             .map(|path| path.to_string_lossy().to_string())
             .unwrap_or_default();
-        let parsed = match std::fs::File::open(&path) {
-            Ok(file) => uasset::AssetHeader::new(std::io::BufReader::new(file)),
-            Err(err) => {
-                out.push(AssetEntry {
-                    name,
-                    relative,
-                    package: String::new(),
-                    exports: 0,
-                    engine: String::new(),
-                    error: Some(err.to_string()),
-                });
-                continue;
-            }
+        let mut entry = AssetEntry {
+            name,
+            relative,
+            package: String::new(),
+            exports: 0,
+            engine: String::new(),
+            error: None,
+            class: String::new(),
+            classes: Vec::new(),
+            actor_classes: Vec::new(),
         };
-        match parsed {
-            Ok(header) => out.push(AssetEntry {
-                name,
-                relative,
-                package: header.package_name,
-                exports: header.exports.len(),
-                engine: format!(
-                    "{}.{}.{}",
-                    header.engine_version.major,
-                    header.engine_version.minor,
-                    header.engine_version.patch
-                ),
-                error: None,
-            }),
-            Err(err) => out.push(AssetEntry {
-                name,
-                relative,
-                package: String::new(),
-                exports: 0,
-                engine: String::new(),
-                error: Some(err.to_string()),
-            }),
+        match parse_asset(&path) {
+            Ok(parsed) => entry.fill(parsed),
+            Err(err) => entry.error = Some(err),
         }
+        out.push(entry);
     }
 }
+
+struct ParsedAsset {
+    package: String,
+    exports: usize,
+    engine: String,
+    class: String,
+    classes: Vec<String>,
+    actor_classes: Vec<String>,
+}
+
+impl AssetEntry {
+    fn fill(&mut self, parsed: ParsedAsset) {
+        self.package = parsed.package;
+        self.exports = parsed.exports;
+        self.engine = parsed.engine;
+        self.class = parsed.class;
+        self.classes = parsed.classes;
+        self.actor_classes = parsed.actor_classes;
+    }
+}
+
+/// Reads the export table of a `.uasset`/`.umap`: package name, export count,
+/// the class of every export and, for maps, the actor classes.
+fn parse_asset(path: &Path) -> Result<ParsedAsset, String> {
+    use uasset::{ObjectReference, ObjectExport};
+
+    let file = std::fs::File::open(path).map_err(|err| err.to_string())?;
+    let header =
+        uasset::AssetHeader::new(std::io::BufReader::new(file)).map_err(|err| err.to_string())?;
+
+    let class_of = |export: &ObjectExport| -> String {
+        match export.class() {
+            ObjectReference::Import { import_index } => header
+                .imports
+                .get(import_index)
+                .and_then(|import| header.resolve_name(&import.class_name).ok())
+                .map(|name| name.to_string())
+                .unwrap_or_default(),
+            ObjectReference::Export { export_index } => header
+                .exports
+                .get(export_index)
+                .and_then(|inner| header.resolve_name(&inner.object_name).ok())
+                .map(|name| name.to_string())
+                .unwrap_or_default(),
+            ObjectReference::None => String::new(),
+        }
+    };
+
+    let mut classes: Vec<String> = Vec::new();
+    let mut actor_classes: Vec<String> = Vec::new();
+    for export in &header.exports {
+        let class = class_of(export);
+        if class.is_empty() {
+            continue;
+        }
+        if !classes.contains(&class) {
+            classes.push(class.clone());
+        }
+        if actor_kind_for_class(&class).is_some() {
+            actor_classes.push(class);
+        }
+    }
+
+    let class = header
+        .exports
+        .first()
+        .map(class_of)
+        .filter(|class| !class.is_empty())
+        .or_else(|| classes.first().cloned())
+        .unwrap_or_else(|| "Package".to_string());
+
+    Ok(ParsedAsset {
+        package: header.package_name.clone(),
+        exports: header.exports.len(),
+        engine: format!(
+            "{}.{}.{}",
+            header.engine_version.major, header.engine_version.minor, header.engine_version.patch
+        ),
+        class,
+        classes,
+        actor_classes,
+    })
+}
+
+/// Maps an Unreal actor class name to a rustreal actor kind.
+pub fn actor_kind_for_class(class: &str) -> Option<ActorKind> {
+    use crate::scene::ActorKind;
+    let class = class.rsplit('.').next().unwrap_or(class).trim();
+    Some(match class {
+        "StaticMeshActor" | "StaticMesh" => ActorKind::StaticMesh,
+        "PointLight" => ActorKind::Light,
+        "SpotLight" => ActorKind::SpotLight,
+        "RectLight" => ActorKind::RectLight,
+        "DirectionalLight" => ActorKind::DirectionalLight,
+        "SkyLight" => ActorKind::SkyLight,
+        "SkyAtmosphere" => ActorKind::Sky,
+        "ExponentialHeightFog" => ActorKind::ExponentialHeightFog,
+        "PostProcessVolume" => ActorKind::PostProcessVolume,
+        "CameraActor" | "Camera" => ActorKind::Camera,
+        "PlayerStart" => ActorKind::PlayerStart,
+        "TriggerBox" => ActorKind::TriggerBox,
+        "TriggerSphere" => ActorKind::TriggerSphere,
+        "DecalActor" => ActorKind::DecalActor,
+        "AmbientSound" | "AudioVolume" => ActorKind::AudioActor,
+        "TargetPoint" => ActorKind::TargetPoint,
+        "NavMeshBoundsVolume" => ActorKind::NavMeshBounds,
+        "SphereReflectionCapture" | "BoxReflectionCapture" | "ReflectionCapture" => {
+            ActorKind::ReflectionCapture
+        }
+        "TextRenderActor" => ActorKind::TextRender,
+        _ => return None,
+    })
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct MapImport {
+    pub added: usize,
+    pub skipped: Vec<(String, usize)>,
+    pub actors: Vec<String>,
+}
+
+impl Project {
+    /// Adds every actor export of a `.umap` to the scene. Export names and
+    /// classes are preserved; UE does not store transforms in a form this
+    /// binary-only reader can trust, so actors are laid out on a grid.
+    pub fn build_scene_from_map(&mut self, relative: &str) -> Result<MapImport, String> {
+        use uasset::{ObjectReference, ObjectExport};
+
+        let path = self.root_dir().join("Content").join(relative);
+        let file = std::fs::File::open(&path).map_err(|err| err.to_string())?;
+        let header = uasset::AssetHeader::new(std::io::BufReader::new(file))
+            .map_err(|err| err.to_string())?;
+        let class_of = |export: &ObjectExport| -> String {
+            match export.class() {
+                ObjectReference::Import { import_index } => header
+                    .imports
+                    .get(import_index)
+                    .and_then(|import| header.resolve_name(&import.class_name).ok())
+                    .map(|name| name.to_string())
+                    .unwrap_or_default(),
+                ObjectReference::Export { export_index } => header
+                    .exports
+                    .get(export_index)
+                    .and_then(|inner| header.resolve_name(&inner.object_name).ok())
+                    .map(|name| name.to_string())
+                    .unwrap_or_default(),
+                ObjectReference::None => String::new(),
+            }
+        };
+
+        let mut result = MapImport::default();
+        for export in &header.exports {
+            let class = class_of(export);
+            let Some(kind) = actor_kind_for_class(&class) else {
+                if !class.is_empty() {
+                    if let Some(entry) = result
+                        .skipped
+                        .iter_mut()
+                        .find(|(name, _)| *name == class)
+                    {
+                        entry.1 += 1;
+                    } else {
+                        result.skipped.push((class, 1));
+                    }
+                }
+                continue;
+            };
+            let export_name = header
+                .resolve_name(&export.object_name)
+                .map(|name| name.to_string())
+                .unwrap_or_else(|_| kind.label().to_string());
+            let id = self.scene.add_actor(kind, Some("Imported".to_string()));
+            let column = (result.added % 8) as f32;
+            let row = (result.added / 8) as f32;
+            let name = Self::unique_actor_name(&self.scene, &export_name);
+            if let Some(actor) = self.scene.find_mut(id) {
+                actor.position = Vec3::new(
+                    (column - 3.5) * 3.0,
+                    kind.default_height(),
+                    row * 3.0,
+                );
+                if kind.is_directional_light() {
+                    actor.rotation = Vec3::new(-42.0, -35.0, 0.0);
+                }
+                actor.folder = "Imported".to_string();
+                actor.name = name.clone();
+            }
+            result.actors.push(name);
+            result.added += 1;
+        }
+        if result.added > 0 {
+            self.dirty = true;
+        }
+        Ok(result)
+    }
+
+    fn unique_actor_name(scene: &Scene, base: &str) -> String {
+        if !scene.actors.iter().any(|actor| actor.name == base) {
+            return base.to_string();
+        }
+        let mut counter = 1;
+        loop {
+            let candidate = format!("{base}_{counter}");
+            if !scene.actors.iter().any(|actor| actor.name == candidate) {
+                return candidate;
+            }
+            counter += 1;
+        }
+    }
+
+    /// Builds the scene from the first `.umap` in `Content/Maps` or `Content`.
+    /// Used when a real Unreal project has no rustreal save game yet.
+    pub fn import_map_actors(&mut self) -> Option<MapImport> {
+        let mut candidates = Vec::new();
+        let maps = self.path.join("Content").join("Maps");
+        if let Ok(entries) = std::fs::read_dir(&maps) {
+            candidates.extend(entries.flatten().map(|entry| entry.path()));
+        }
+        if let Ok(entries) = std::fs::read_dir(self.path.join("Content")) {
+            candidates.extend(entries.flatten().map(|entry| entry.path()));
+        }
+        let map = candidates
+            .into_iter()
+            .find(|path| path.extension().and_then(|ext| ext.to_str()) == Some("umap"))?;
+        let relative = map
+            .strip_prefix(self.path.join("Content"))
+            .ok()?
+            .to_string_lossy()
+            .to_string();
+        self.build_scene_from_map(&relative).ok()
+    }
+}
+
 
 pub fn sanitize_name(value: &str) -> String {
     value
@@ -1170,9 +1462,22 @@ mod tests {
                 .exists()
         );
 
+        assert!(target.join("Config").join("DefaultEngine.ini").exists());
+        assert!(target.join("Config").join("DefaultGame.ini").exists());
+        assert!(target.join("README.md").exists());
+        let level = std::fs::read_to_string(
+            target.join("Content").join("Maps").join("Export Me.t3d"),
+        )
+        .unwrap();
+        assert!(level.starts_with("Begin Map"));
+        assert!(level.contains("Begin Actor"));
+        let ini = std::fs::read_to_string(target.join("Config").join("DefaultEngine.ini")).unwrap();
+        assert!(ini.contains("EditorStartupMap=/Game/Maps/Export Me.Export Me"));
+
         let reopened = Project::open(&target).unwrap();
         assert_eq!(reopened.format, ProjectFormat::Unreal);
         assert_eq!(reopened.name, "Export Me");
+        assert!(reopened.map_import_note.is_none());
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -1211,3 +1516,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 }
+
+fn export_readme(name: &str, actors: usize) -> String {
+    format!(
+        "# {name}\n\nExported from rustreal.\n\n## Opening in Unreal Engine\n\n1. Open `{name}.uproject` with Unreal Engine 5.3 or newer.\n2. Create an empty level (`File > New Level > Empty Level`) and save it as\n   `Content/Maps/{name}`.\n3. Rebuild the level from the exported text:\n   - `File > Import Into Level…` and pick `Content/Maps/{name}.t3d`, or\n   - open `Content/Maps/{name}.t3d` in a text editor and paste the actors\n     into the level viewport (`Ctrl+V`).\n\nThe level file contains {actors} actors with their transforms, lights and\nbasic shape meshes. Materials created in rustreal are not converted to Unreal\nmaterials; apply them in the editor.\n\n`Saved/SaveGames/{name}.sav` keeps the full rustreal project state and is what\nrustreal itself reloads when this folder is opened again.\n",
+        name = name,
+        actors = actors
+    )
+}
+

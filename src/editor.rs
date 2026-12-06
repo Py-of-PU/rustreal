@@ -84,6 +84,7 @@ pub struct EditorState {
     pub ui_preview: bool,
     pub show_shortcuts: bool,
     pub play_process: Option<std::process::Child>,
+    pub shader_index: usize,
 }
 
 impl EditorState {
@@ -122,6 +123,7 @@ impl EditorState {
             ui_preview: false,
             show_shortcuts: false,
             play_process: None,
+            shader_index: 0,
         };
         state.selection = state
             .project
@@ -306,6 +308,28 @@ impl EditorState {
     fn add_actor(&mut self, kind: ActorKind) {
         self.snapshot();
         let id = self.project.scene.add_actor(kind, None);
+        let target = self.viewport.camera.eye() + self.viewport.camera.forward() * 8.0;
+        let slot = (self.project.scene.actors.len() % 5) as f32 - 2.0;
+        if let Some(actor) = self.project.scene.find_mut(id) {
+            actor.position = Vec3::new(
+                target.x + slot * 1.2,
+                target.y.max(kind.default_height()),
+                target.z + slot * 1.2,
+            );
+            if kind.is_directional_light() {
+                actor.rotation = Vec3::new(-42.0, -35.0, 0.0);
+                actor.position = Vec3::new(0.0, 8.0, 0.0);
+            }
+            if kind.is_sky() || kind == ActorKind::PostProcessVolume {
+                actor.position = Vec3::new(0.0, 0.0, 0.0);
+            }
+            if kind.is_light() || kind.is_sky() {
+                actor.folder = "Environment".to_string();
+            }
+        }
+        if kind == ActorKind::Sky {
+            self.project.scene.sky.enabled = true;
+        }
         self.select_only(id);
         self.project.dirty = true;
         self.log(
@@ -556,6 +580,16 @@ impl EditorState {
         }
         if ctx.input(|input| input.modifiers.command && input.key_pressed(egui::Key::A)) {
             self.select_all();
+        }
+        if ctx.input(|input| input.modifiers.command && input.key_pressed(egui::Key::G)) {
+            self.viewport.show_grid = !self.viewport.show_grid;
+            self.log(
+                Severity::Note,
+                format!(
+                    "Grid {}",
+                    if self.viewport.show_grid { "on" } else { "off" }
+                ),
+            );
         }
         if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
             self.selection.clear();
@@ -1196,6 +1230,8 @@ impl EditorState {
             PanelId::Scripts => self.panel_scripts(ui),
             PanelId::Animation => self.panel_animation(ui, icons),
             PanelId::Ui => self.panel_ui(ui, icons),
+            PanelId::Lighting => self.panel_lighting(ui, icons),
+            PanelId::Shaders => self.panel_shaders(ui, icons),
         }
     }
 
@@ -1676,7 +1712,7 @@ impl EditorState {
                     }
                 }
 
-                if matches("Mesh") || matches("Texture") {
+                if matches("Mesh") || matches("Texture") || matches("Material") {
                     section(ui, "Rendering");
                     if matches("Mesh") {
                         property_row(ui, "Mesh", |ui| {
@@ -1701,6 +1737,14 @@ impl EditorState {
                                             .clicked()
                                         {
                                             updated.mesh = name.clone();
+                                            let texture = self
+                                                .project
+                                                .meshes
+                                                .iter()
+                                                .find(|mesh| mesh.name == *name)
+                                                .and_then(|mesh| mesh.texture.clone())
+                                                .unwrap_or_default();
+                                            updated.texture = texture;
                                         }
                                     }
                                 });
@@ -1732,6 +1776,93 @@ impl EditorState {
                                         }
                                     }
                                 });
+                        });
+                    }
+                    if matches("Material") {
+                        property_row(ui, "Material", |ui| {
+                            let selected = if updated.material.is_empty() {
+                                "Built-in shading".to_string()
+                            } else {
+                                updated.material.clone()
+                            };
+                            egui::ComboBox::from_id_salt("actor_material_select")
+                                .selected_text(selected)
+                                .width(150.0)
+                                .show_ui(ui, |ui| {
+                                    if ui
+                                        .selectable_label(
+                                            updated.material.is_empty(),
+                                            "Built-in shading",
+                                        )
+                                        .clicked()
+                                    {
+                                        updated.material.clear();
+                                    }
+                                    for material in &self.project.scene.materials {
+                                        let name = material.name.clone();
+                                        if ui
+                                            .selectable_label(updated.material == name, &name)
+                                            .clicked()
+                                        {
+                                            updated.material = name.clone();
+                                        }
+                                    }
+                                });
+                        });
+                    }
+                }
+
+                if updated.kind.is_light()
+                    && (matches("Light") || matches("Intensity") || matches("Range") || matches("Color"))
+                {
+                    section(ui, "Light");
+                    property_row(ui, "Type", |ui| {
+                        ui.label(
+                            RichText::new(updated.kind.ue_class())
+                                .size(SMALL)
+                                .color(TEXT),
+                        );
+                    });
+                    property_row(ui, "Intensity", |ui| {
+                        let auto = if updated.kind.is_directional_light() {
+                            1.0
+                        } else {
+                            8.0
+                        };
+                        if updated.intensity <= 0.0 {
+                            ui.label(RichText::new("auto").size(SMALL).color(TEXT_FAINT));
+                            if ui.add(theme::tool_button("Override")).clicked() {
+                                updated.intensity = auto;
+                            }
+                        } else {
+                            ui.add(
+                                egui::DragValue::new(&mut updated.intensity)
+                                    .speed(0.02)
+                                    .range(0.0..=24.0),
+                            );
+                        }
+                    });
+                    if !updated.kind.is_directional_light() {
+                        property_row(ui, "Range", |ui| {
+                            ui.add(
+                                egui::DragValue::new(&mut updated.range)
+                                    .speed(0.1)
+                                    .range(0.0..=200.0)
+                                    .suffix(" m"),
+                            );
+                        });
+                    }
+                    if updated.kind.is_directional_light() {
+                        property_row(ui, "Direction", |ui| {
+                            let forward = updated.forward();
+                            ui.label(
+                                RichText::new(format!(
+                                    "x {:.2}  y {:.2}  z {:.2}",
+                                    forward.x, forward.y, forward.z
+                                ))
+                                .size(SMALL)
+                                .color(TEXT_DIM),
+                            );
                         });
                     }
                 }
@@ -1793,6 +1924,9 @@ impl EditorState {
                 || actor.folder != updated.folder
                 || actor.mesh != updated.mesh
                 || actor.texture != updated.texture
+                || actor.material != updated.material
+                || actor.intensity != updated.intensity
+                || actor.range != updated.range
             {
                 actor.position = updated.position;
                 actor.rotation = updated.rotation;
@@ -1803,6 +1937,9 @@ impl EditorState {
                 actor.folder = updated.folder.clone();
                 actor.mesh = updated.mesh.clone();
                 actor.texture = updated.texture.clone();
+                actor.material = updated.material.clone();
+                actor.intensity = updated.intensity;
+                actor.range = updated.range;
                 self.project.dirty = true;
             }
         }
@@ -1814,6 +1951,8 @@ impl EditorState {
         if rect.width() < 4.0 || rect.height() < 4.0 {
             return;
         }
+        let show_forward = ui
+            .input(|input| input.key_down(egui::Key::G) && !input.modifiers.command);
         let output = viewport::draw(
             ui,
             rect,
@@ -1822,6 +1961,7 @@ impl EditorState {
             &self.project.meshes,
             &self.selection,
             icons,
+            show_forward,
         );
         self.viewport_rect = Some(rect);
         if let Some((ids, additive)) = output.marquee {
@@ -1951,6 +2091,28 @@ impl EditorState {
                     self.show_about = true;
                 }
                 if ui
+                    .add(theme::tool_button(if self.viewport.show_grid {
+                        "Grid: On"
+                    } else {
+                        "Grid: Off"
+                    }))
+                    .on_hover_text("Toggle the infinite grid (⌘G)")
+                    .clicked()
+                {
+                    self.viewport.show_grid = !self.viewport.show_grid;
+                }
+                if ui
+                    .add(theme::tool_button(if self.viewport.show_icons {
+                        "Icons: On"
+                    } else {
+                        "Icons: Off"
+                    }))
+                    .on_hover_text("Toggle actor icons")
+                    .clicked()
+                {
+                    self.viewport.show_icons = !self.viewport.show_icons;
+                }
+                if ui
                     .add(theme::tool_button(if self.ui_preview {
                         "UI: On"
                     } else {
@@ -1978,6 +2140,413 @@ impl EditorState {
                     .color(TEXT_FAINT),
                 );
             });
+        });
+    }
+
+    fn panel_lighting(&mut self, ui: &mut egui::Ui, icons: &IconSet) {
+        let sun_id = self
+            .project
+            .scene
+            .actors
+            .iter()
+            .find(|actor| actor.kind.is_directional_light())
+            .map(|actor| actor.id);
+
+        egui::ScrollArea::vertical()
+            .id_salt("lighting_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                section(ui, "Sun");
+                if let Some(id) = sun_id {
+                    let index = self
+                        .project
+                        .scene
+                        .actors
+                        .iter()
+                        .position(|actor| actor.id == id)
+                        .unwrap_or(0);
+                    let name = self.project.scene.actors[index].name.clone();
+                    property_row(ui, "Actor", |ui| {
+                        ui.label(RichText::new(&name).size(SMALL).color(TEXT));
+                    });
+                    let mut dirty = false;
+                    if let Some(actor) = self.project.scene.actors.get_mut(index) {
+                        property_row(ui, "Yaw", |ui| {
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut actor.rotation.y)
+                                        .speed(0.5)
+                                        .suffix("°"),
+                                )
+                                .changed()
+                            {
+                                dirty = true;
+                            }
+                        });
+                        property_row(ui, "Pitch", |ui| {
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut actor.rotation.x)
+                                        .speed(0.5)
+                                        .range(-89.0..=89.0)
+                                        .suffix("°"),
+                                )
+                                .changed()
+                            {
+                                dirty = true;
+                            }
+                        });
+                        property_row(ui, "Intensity", |ui| {
+                            let mut value = actor.intensity();
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut value)
+                                        .speed(0.02)
+                                        .range(0.0..=10.0),
+                                )
+                                .changed()
+                            {
+                                actor.intensity = value;
+                                dirty = true;
+                            }
+                        });
+                        property_row(ui, "Colour", |ui| {
+                            let mut color = Color32::from_rgb(
+                                actor.color[0],
+                                actor.color[1],
+                                actor.color[2],
+                            );
+                            if ui.color_edit_button_srgba(&mut color).changed() {
+                                actor.color = [color.r(), color.g(), color.b()];
+                                dirty = true;
+                            }
+                        });
+                    }
+                    if dirty {
+                        self.project.dirty = true;
+                    }
+                    property_row(ui, "Direction", |ui| {
+                        let (travel, _, _) = self.project.scene.sun_light();
+                        ui.label(
+                            RichText::new(format!(
+                                "x {:.2}  y {:.2}  z {:.2}",
+                                travel.x, travel.y, travel.z
+                            ))
+                            .size(SMALL)
+                            .color(TEXT_DIM),
+                        );
+                    });
+                } else {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(
+                                "No Sun actor: the scene is lit by the Sky settings below.",
+                            )
+                            .size(SMALL)
+                            .color(TEXT_FAINT),
+                        );
+                    });
+                    let mut dirty = false;
+                    property_row(ui, "Azimuth", |ui| {
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut self.project.scene.sky.sun_direction.x)
+                                    .speed(0.01)
+                                    .range(-1.0..=1.0),
+                            )
+                            .changed()
+                        {
+                            dirty = true;
+                        }
+                    });
+                    property_row(ui, "Elevation", |ui| {
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut self.project.scene.sky.sun_direction.y)
+                                    .speed(0.01)
+                                    .range(-1.0..=1.0),
+                            )
+                            .changed()
+                        {
+                            dirty = true;
+                        }
+                    });
+                    property_row(ui, "Tilt", |ui| {
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut self.project.scene.sky.sun_direction.z)
+                                    .speed(0.01)
+                                    .range(-1.0..=1.0),
+                            )
+                            .changed()
+                        {
+                            dirty = true;
+                        }
+                    });
+                    property_row(ui, "Intensity", |ui| {
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut self.project.scene.sky.sun_intensity)
+                                    .speed(0.02)
+                                    .range(0.0..=8.0),
+                            )
+                            .changed()
+                        {
+                            dirty = true;
+                        }
+                    });
+                    property_row(ui, "Colour", |ui| {
+                        let mut color = Color32::from_rgb(
+                            self.project.scene.sky.sun_color[0],
+                            self.project.scene.sky.sun_color[1],
+                            self.project.scene.sky.sun_color[2],
+                        );
+                        if ui.color_edit_button_srgba(&mut color).changed() {
+                            self.project.scene.sky.sun_color =
+                                [color.r(), color.g(), color.b()];
+                            dirty = true;
+                        }
+                    });
+                    if dirty {
+                        self.project.dirty = true;
+                    }
+                }
+
+                section(ui, "Sky");
+                property_row(ui, "Enabled", |ui| {
+                    if ui
+                        .checkbox(&mut self.project.scene.sky.enabled, "")
+                        .changed()
+                    {
+                        self.project.dirty = true;
+                    }
+                });
+                property_row(ui, "Top", |ui| {
+                    let mut color = Color32::from_rgb(
+                        self.project.scene.sky.top_color[0],
+                        self.project.scene.sky.top_color[1],
+                        self.project.scene.sky.top_color[2],
+                    );
+                    if ui.color_edit_button_srgba(&mut color).changed() {
+                        self.project.scene.sky.top_color = [color.r(), color.g(), color.b()];
+                        self.project.dirty = true;
+                    }
+                });
+                property_row(ui, "Horizon", |ui| {
+                    let mut color = Color32::from_rgb(
+                        self.project.scene.sky.horizon_color[0],
+                        self.project.scene.sky.horizon_color[1],
+                        self.project.scene.sky.horizon_color[2],
+                    );
+                    if ui.color_edit_button_srgba(&mut color).changed() {
+                        self.project.scene.sky.horizon_color = [color.r(), color.g(), color.b()];
+                        self.project.dirty = true;
+                    }
+                });
+                property_row(ui, "Ground", |ui| {
+                    let mut color = Color32::from_rgb(
+                        self.project.scene.sky.ground_color[0],
+                        self.project.scene.sky.ground_color[1],
+                        self.project.scene.sky.ground_color[2],
+                    );
+                    if ui.color_edit_button_srgba(&mut color).changed() {
+                        self.project.scene.sky.ground_color = [color.r(), color.g(), color.b()];
+                        self.project.dirty = true;
+                    }
+                });
+
+                section(ui, "Scene lights");
+                let light_count = self
+                    .project
+                    .scene
+                    .actors
+                    .iter()
+                    .filter(|actor| actor.is_light())
+                    .count();
+                ui.horizontal_wrapped(|ui| {
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "{light_count} light actor(s) · ambient is derived from the ground and horizon colours"
+                        ))
+                        .size(SMALL)
+                        .color(TEXT_FAINT),
+                    );
+                });
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(6.0);
+                    if ui.add(theme::tool_button("Add Sun")).clicked() {
+                        self.add_actor(ActorKind::Sun);
+                    }
+                    if ui.add(theme::tool_button("Add Sky")).clicked() {
+                        self.add_actor(ActorKind::Sky);
+                    }
+                    if ui.add(theme::tool_button("Add Point Light")).clicked() {
+                        self.add_actor(ActorKind::Light);
+                    }
+                });
+                ui.add_space(6.0);
+                let _ = icons;
+            });
+    }
+
+    fn panel_shaders(&mut self, ui: &mut egui::Ui, icons: &IconSet) {
+        theme::toolbar(ui, |ui| {
+            if ui.add(theme::tool_button("New")).clicked() {
+                let index = self.project.scene.materials.len() + 1;
+                self.project.scene.materials.push(crate::shader::Material::new(
+                    format!("Material {index}"),
+                    crate::shader::DEFAULT_SOURCE,
+                ));
+                self.shader_index = self.project.scene.materials.len() - 1;
+                self.project.dirty = true;
+            }
+            if ui.add(theme::tool_button("Delete")).clicked()
+                && self.project.scene.materials.len() > 1
+                && self.shader_index < self.project.scene.materials.len()
+            {
+                let removed = self.project.scene.materials.remove(self.shader_index);
+                for actor in &mut self.project.scene.actors {
+                    if actor.material == removed.name {
+                        actor.material.clear();
+                    }
+                }
+                self.shader_index = self.shader_index.saturating_sub(1);
+                self.project.dirty = true;
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "{} material{}",
+                        self.project.scene.materials.len(),
+                        if self.project.scene.materials.len() == 1 {
+                            ""
+                        } else {
+                            "s"
+                        }
+                    ))
+                    .size(SMALL)
+                    .color(TEXT_FAINT),
+                );
+            });
+        });
+
+        if self.shader_index >= self.project.scene.materials.len() {
+            self.shader_index = self.project.scene.materials.len().saturating_sub(1);
+        }
+
+        ui.horizontal_wrapped(|ui| {
+            for (index, material) in self.project.scene.materials.iter().enumerate() {
+                let selected = index == self.shader_index;
+                if ui
+                    .selectable_label(
+                        selected,
+                        RichText::new(&material.name).size(SMALL).color(if selected {
+                            TEXT_BRIGHT
+                        } else {
+                            TEXT_DIM
+                        }),
+                    )
+                    .clicked()
+                {
+                    self.shader_index = index;
+                }
+            }
+        });
+        theme::divider(ui);
+
+        let index = self.shader_index;
+        if let Some(material) = self.project.scene.materials.get_mut(index) {
+            property_row(ui, "Name", |ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut material.name)
+                        .desired_width(ui.available_width().min(220.0))
+                        .font(egui::TextStyle::Small),
+                );
+            });
+            ui.add_space(4.0);
+            let response = ui.add(
+                egui::TextEdit::multiline(&mut material.source)
+                    .font(egui::TextStyle::Monospace)
+                    .code_editor()
+                    .desired_width(f32::INFINITY)
+                    .desired_rows(10),
+            );
+            if response.changed() {
+                self.project.dirty = true;
+            }
+        }
+
+        let status = self
+            .project
+            .scene
+            .materials
+            .get(index)
+            .map(|material| material.compile());
+        match status {
+            Some(Ok(_)) => {
+                ui.label(
+                    RichText::new("● compiled")
+                        .size(SMALL)
+                        .color(Color32::from_rgb(0x7A, 0xD8, 0x92)),
+                );
+            }
+            Some(Err(err)) => {
+                ui.label(RichText::new(format!("● {err}")).size(SMALL).color(ERR));
+            }
+            None => {}
+        }
+
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.add_space(2.0);
+            for (label, source) in [
+                ("Lit", crate::shader::DEFAULT_SOURCE),
+                ("Unlit", crate::shader::UNLIT_SOURCE),
+                ("Checker", crate::shader::CHECKER_SOURCE),
+                ("Rim", crate::shader::RIM_SOURCE),
+            ] {
+                if ui.add(theme::tool_button(label)).clicked() {
+                    if let Some(material) = self.project.scene.materials.get_mut(index) {
+                        material.source = source.to_string();
+                        self.project.dirty = true;
+                    }
+                }
+            }
+            if ui.add(theme::tool_button("Assign to selection")).clicked() {
+                let name = self
+                    .project
+                    .scene
+                    .materials
+                    .get(index)
+                    .map(|material| material.name.clone());
+                if let Some(name) = name {
+                    for id in self.selection.clone() {
+                        if let Some(actor) = self.project.scene.find_mut(id) {
+                            actor.material = name.clone();
+                            self.project.dirty = true;
+                        }
+                    }
+                    self.log(
+                        Severity::Note,
+                        format!("Assigned material “{name}” to selection"),
+                    );
+                }
+            }
+        });
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new(
+                    "inputs: albedo normal light_dir view_dir sun_color ambient world_pos time rough metal · assign to `color`",
+                )
+                .size(9.5)
+                .color(TEXT_FAINT),
+            );
+            let _ = icons;
         });
     }
 
@@ -2295,30 +2864,84 @@ Double-click to add a Static Mesh Actor"
                 }
 
                 if self.project.format == ProjectFormat::Unreal {
+                    let mut rebuild: Option<String> = None;
                     for asset in &self.project.assets {
+                        let detail = match &asset.error {
+                            Some(err) => err.clone(),
+                            None => {
+                                let classes = asset.class_summary();
+                                if classes.is_empty() {
+                                    format!("{} exports · UE{}", asset.exports, asset.engine)
+                                } else {
+                                    format!(
+                                        "{} exports · UE{} · {}",
+                                        asset.exports, asset.engine, classes
+                                    )
+                                }
+                            }
+                        };
                         let hint = format!(
-                            "{}\npackage: {}\n{}",
+                            "{}\npackage: {}\nclasses: {}\n{}",
                             asset.relative,
-                            asset.package,
-                            asset
-                                .error
-                                .clone()
-                                .unwrap_or_else(|| format!(
-                                    "{} exports · UE{}",
-                                    asset.exports, asset.engine
-                                ))
+                            if asset.package.is_empty() {
+                                "-"
+                            } else {
+                                &asset.package
+                            },
+                            if asset.classes.is_empty() {
+                                "-".to_string()
+                            } else {
+                                asset.classes.join(", ")
+                            },
+                            detail
                         );
-                        theme::list_row(ui, false, Some(&hint), |ui| {
+                        let row = theme::list_row(ui, false, Some(&hint), |ui| {
                             icons.show(ui, "level", 12.0, Color32::from_rgb(0x8A, 0xA8, 0xD8));
                             ui.label(RichText::new(&asset.name).size(SMALL).color(TEXT));
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                let info = match &asset.error {
-                                    Some(err) => format!("error: {}", truncate(err, 40)),
-                                    None => format!("{} exports · UE{}", asset.exports, asset.engine),
-                                };
-                                ui.label(RichText::new(info).size(SMALL).color(TEXT_FAINT));
+                                ui.label(
+                                    RichText::new(if asset.is_map() {
+                                        format!("level · {}", asset.actor_classes.len())
+                                    } else {
+                                        truncate(&asset.class, 18)
+                                    })
+                                    .size(SMALL)
+                                    .color(TEXT_FAINT),
+                                );
                             });
                         });
+                        if asset.is_map() {
+                            row.context_menu(|ui| {
+                                if ui.button("Rebuild Scene from This Level").clicked() {
+                                    rebuild = Some(asset.relative.clone());
+                                    ui.close();
+                                }
+                            });
+                        }
+                    }
+                    if let Some(relative) = rebuild {
+                        match self.project.build_scene_from_map(&relative) {
+                            Ok(result) => {
+                                let mut message = format!(
+                                    "Rebuilt scene from {relative}: {} actors",
+                                    result.added
+                                );
+                                if !result.skipped.is_empty() {
+                                    let skipped: Vec<String> = result
+                                        .skipped
+                                        .iter()
+                                        .map(|(class, count)| format!("{class}×{count}"))
+                                        .collect();
+                                    message.push_str(&format!(
+                                        "; skipped {}",
+                                        skipped.join(", ")
+                                    ));
+                                }
+                                self.log(Severity::Note, message);
+                                self.status = format!("Imported {} actors", result.added);
+                            }
+                            Err(err) => self.log(Severity::Error, format!("Level import failed: {err}")),
+                        }
                     }
                 }
             });
@@ -3382,7 +4005,7 @@ enum TabAction {
 
 fn actor_menu(ui: &mut egui::Ui, icons: &IconSet, target: &mut Option<ActorKind>) {
     ui.label(
-        RichText::new("rustreal primitives")
+        RichText::new("Primitives")
             .size(10.0)
             .color(TEXT_FAINT),
     );
@@ -3394,11 +4017,23 @@ fn actor_menu(ui: &mut egui::Ui, icons: &IconSet, target: &mut Option<ActorKind>
     }
     ui.separator();
     ui.label(
+        RichText::new("Lights & Atmosphere")
+            .size(10.0)
+            .color(ACCENT),
+    );
+    for kind in ActorKind::LIGHTS {
+        if actor_menu_item(ui, icons, kind) {
+            *target = Some(kind);
+            ui.close();
+        }
+    }
+    ui.separator();
+    ui.label(
         RichText::new("Unreal Engine objects")
             .size(10.0)
             .color(ACCENT),
     );
-    for kind in ActorKind::UNREAL_OBJECTS {
+    for kind in ActorKind::GAMEPLAY {
         if actor_menu_item(ui, icons, kind) {
             *target = Some(kind);
             ui.close();

@@ -13,10 +13,12 @@ pub enum PanelId {
     Scripts,
     Animation,
     Ui,
+    Lighting,
+    Shaders,
 }
 
 impl PanelId {
-    pub const ALL: [PanelId; 8] = [
+    pub const ALL: [PanelId; 10] = [
         PanelId::Explorer,
         PanelId::Properties,
         PanelId::Viewport,
@@ -25,6 +27,8 @@ impl PanelId {
         PanelId::Scripts,
         PanelId::Animation,
         PanelId::Ui,
+        PanelId::Lighting,
+        PanelId::Shaders,
     ];
 
     pub fn title(self) -> &'static str {
@@ -37,6 +41,8 @@ impl PanelId {
             PanelId::Scripts => "Scripts",
             PanelId::Animation => "Animation",
             PanelId::Ui => "UI",
+            PanelId::Lighting => "Lighting",
+            PanelId::Shaders => "Shaders",
         }
     }
 
@@ -48,7 +54,9 @@ impl PanelId {
             | PanelId::Content
             | PanelId::Scripts
             | PanelId::Animation
-            | PanelId::Ui => Slot::Bottom,
+            | PanelId::Ui
+            | PanelId::Lighting
+            | PanelId::Shaders => Slot::Bottom,
         }
     }
 }
@@ -98,6 +106,8 @@ impl Default for DockLayout {
                         PanelId::Scripts,
                         PanelId::Animation,
                         PanelId::Ui,
+                        PanelId::Lighting,
+                        PanelId::Shaders,
                     ],
                 ),
             ],
@@ -108,7 +118,7 @@ impl Default for DockLayout {
             ],
             left_width: 250.0,
             right_width: 250.0,
-            bottom_height: 210.0,
+            bottom_height: 250.0,
         }
     }
 }

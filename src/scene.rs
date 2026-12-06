@@ -251,18 +251,70 @@ pub enum ActorKind {
     PlayerStart,
     TriggerBox,
     EmptyActor,
+    Cylinder,
+    Torus,
+    /// Directional light actor that drives the sky sun.
+    Sun,
+    /// Sky Atmosphere actor.
+    Sky,
+    SkyLight,
+    RectLight,
+    PostProcessVolume,
+    ExponentialHeightFog,
+    DecalActor,
+    TargetPoint,
+    AudioActor,
+    NavMeshBounds,
+    ReflectionCapture,
+    TextRender,
+    TriggerSphere,
 }
 
 impl ActorKind {
-    pub const PRIMITIVES: [ActorKind; 5] = [
+    pub const PRIMITIVES: [ActorKind; 7] = [
+        ActorKind::Cube,
+        ActorKind::Sphere,
+        ActorKind::Cone,
+        ActorKind::Cylinder,
+        ActorKind::Torus,
+        ActorKind::Plane,
+        ActorKind::Character,
+    ];
+
+    pub const LIGHTS: [ActorKind; 9] = [
+        ActorKind::Sun,
+        ActorKind::Light,
+        ActorKind::SpotLight,
+        ActorKind::RectLight,
+        ActorKind::DirectionalLight,
+        ActorKind::SkyLight,
+        ActorKind::Sky,
+        ActorKind::ExponentialHeightFog,
+        ActorKind::PostProcessVolume,
+    ];
+
+    pub const GAMEPLAY: [ActorKind; 13] = [
+        ActorKind::StaticMesh,
+        ActorKind::Camera,
+        ActorKind::PlayerStart,
+        ActorKind::TriggerBox,
+        ActorKind::TriggerSphere,
+        ActorKind::TargetPoint,
+        ActorKind::DecalActor,
+        ActorKind::AudioActor,
+        ActorKind::NavMeshBounds,
+        ActorKind::ReflectionCapture,
+        ActorKind::TextRender,
+        ActorKind::EmptyActor,
+        ActorKind::Script,
+    ];
+
+    pub const ALL: [ActorKind; 29] = [
         ActorKind::Cube,
         ActorKind::Sphere,
         ActorKind::Cone,
         ActorKind::Plane,
         ActorKind::Character,
-    ];
-
-    pub const UNREAL_OBJECTS: [ActorKind; 9] = [
         ActorKind::StaticMesh,
         ActorKind::Light,
         ActorKind::SpotLight,
@@ -272,23 +324,21 @@ impl ActorKind {
         ActorKind::TriggerBox,
         ActorKind::EmptyActor,
         ActorKind::Script,
-    ];
-
-    pub const ALL: [ActorKind; 14] = [
-        ActorKind::Cube,
-        ActorKind::Sphere,
-        ActorKind::Cone,
-        ActorKind::Plane,
-        ActorKind::Character,
-        ActorKind::StaticMesh,
-        ActorKind::Light,
-        ActorKind::SpotLight,
-        ActorKind::DirectionalLight,
-        ActorKind::Camera,
-        ActorKind::PlayerStart,
-        ActorKind::TriggerBox,
-        ActorKind::EmptyActor,
-        ActorKind::Script,
+        ActorKind::Cylinder,
+        ActorKind::Torus,
+        ActorKind::Sun,
+        ActorKind::Sky,
+        ActorKind::SkyLight,
+        ActorKind::RectLight,
+        ActorKind::PostProcessVolume,
+        ActorKind::ExponentialHeightFog,
+        ActorKind::DecalActor,
+        ActorKind::TargetPoint,
+        ActorKind::AudioActor,
+        ActorKind::NavMeshBounds,
+        ActorKind::ReflectionCapture,
+        ActorKind::TextRender,
+        ActorKind::TriggerSphere,
     ];
 
     pub fn label(self) -> &'static str {
@@ -307,6 +357,21 @@ impl ActorKind {
             ActorKind::PlayerStart => "Player Start",
             ActorKind::TriggerBox => "Trigger Box",
             ActorKind::EmptyActor => "Empty Actor",
+            ActorKind::Cylinder => "Cylinder",
+            ActorKind::Torus => "Torus",
+            ActorKind::Sun => "Sun",
+            ActorKind::Sky => "Sky",
+            ActorKind::SkyLight => "Sky Light",
+            ActorKind::RectLight => "Rect Light",
+            ActorKind::PostProcessVolume => "Post Process Volume",
+            ActorKind::ExponentialHeightFog => "Exponential Height Fog",
+            ActorKind::DecalActor => "Decal Actor",
+            ActorKind::TargetPoint => "Target Point",
+            ActorKind::AudioActor => "Audio Actor",
+            ActorKind::NavMeshBounds => "NavMesh Bounds",
+            ActorKind::ReflectionCapture => "Reflection Capture",
+            ActorKind::TextRender => "Text Render",
+            ActorKind::TriggerSphere => "Trigger Sphere",
         }
     }
 
@@ -315,33 +380,55 @@ impl ActorKind {
             ActorKind::Cube
             | ActorKind::Sphere
             | ActorKind::Cone
+            | ActorKind::Cylinder
+            | ActorKind::Torus
             | ActorKind::Plane
             | ActorKind::StaticMesh => "StaticMeshActor",
             ActorKind::Light => "PointLight",
             ActorKind::SpotLight => "SpotLight",
-            ActorKind::DirectionalLight => "DirectionalLight",
+            ActorKind::DirectionalLight | ActorKind::Sun => "DirectionalLight",
             ActorKind::Camera => "CameraActor",
             ActorKind::Character => "Character",
             ActorKind::Script => "ScriptActor",
             ActorKind::PlayerStart => "PlayerStart",
             ActorKind::TriggerBox => "TriggerBox",
             ActorKind::EmptyActor => "AActor",
+            ActorKind::Sky => "SkyAtmosphere",
+            ActorKind::SkyLight => "SkyLight",
+            ActorKind::RectLight => "RectLight",
+            ActorKind::PostProcessVolume => "PostProcessVolume",
+            ActorKind::ExponentialHeightFog => "ExponentialHeightFog",
+            ActorKind::DecalActor => "DecalActor",
+            ActorKind::TargetPoint => "TargetPoint",
+            ActorKind::AudioActor => "AmbientSound",
+            ActorKind::NavMeshBounds => "NavMeshBoundsVolume",
+            ActorKind::ReflectionCapture => "SphereReflectionCapture",
+            ActorKind::TextRender => "TextRenderActor",
+            ActorKind::TriggerSphere => "TriggerSphere",
         }
     }
 
     pub fn icon(self) -> &'static str {
         match self {
             ActorKind::Cube | ActorKind::StaticMesh => "cube",
-            ActorKind::Sphere => "sphere",
+            ActorKind::Sphere | ActorKind::ReflectionCapture => "sphere",
             ActorKind::Cone => "cone",
-            ActorKind::Plane => "box",
+            ActorKind::Cylinder | ActorKind::Torus | ActorKind::Plane => "box",
             ActorKind::Light | ActorKind::SpotLight | ActorKind::DirectionalLight => "light",
+            ActorKind::Sun => "light",
+            ActorKind::SkyLight | ActorKind::RectLight => "light",
+            ActorKind::Sky => "level",
             ActorKind::Camera => "sequence",
             ActorKind::Character => "character",
             ActorKind::Script => "cpp",
             ActorKind::PlayerStart => "play",
-            ActorKind::TriggerBox => "box",
-            ActorKind::EmptyActor => "add",
+            ActorKind::TriggerBox | ActorKind::TriggerSphere | ActorKind::NavMeshBounds => "box",
+            ActorKind::EmptyActor | ActorKind::TargetPoint => "add",
+            ActorKind::PostProcessVolume | ActorKind::DecalActor | ActorKind::TextRender => {
+                "material"
+            }
+            ActorKind::ExponentialHeightFog => "eye",
+            ActorKind::AudioActor => "play",
         }
     }
 
@@ -360,6 +447,21 @@ impl ActorKind {
             ActorKind::PlayerStart => [0x6A, 0xC8, 0x8A],
             ActorKind::TriggerBox => [0xC8, 0x7A, 0xB8],
             ActorKind::EmptyActor => [0x8A, 0x8A, 0x94],
+            ActorKind::Cylinder => [0x8E, 0xA6, 0xB8],
+            ActorKind::Torus => [0xB8, 0x9A, 0x7E],
+            ActorKind::Sun => [0xFF, 0xE1, 0x8A],
+            ActorKind::Sky => [0x6E, 0x9A, 0xD2],
+            ActorKind::SkyLight => [0xB4, 0xC8, 0xE8],
+            ActorKind::RectLight => [0xF0, 0xDC, 0xA6],
+            ActorKind::PostProcessVolume => [0x8E, 0x7E, 0xC2],
+            ActorKind::ExponentialHeightFog => [0xA6, 0xB4, 0xC0],
+            ActorKind::DecalActor => [0xC2, 0x8E, 0x9E],
+            ActorKind::TargetPoint => [0x8A, 0xB8, 0x8A],
+            ActorKind::AudioActor => [0x8A, 0xB4, 0xC8],
+            ActorKind::NavMeshBounds => [0x74, 0xC8, 0x9A],
+            ActorKind::ReflectionCapture => [0x9E, 0xA6, 0xD8],
+            ActorKind::TextRender => [0xD8, 0xD0, 0xA0],
+            ActorKind::TriggerSphere => [0xC8, 0x8A, 0xC8],
         }
     }
 
@@ -369,17 +471,43 @@ impl ActorKind {
             ActorKind::Cube
                 | ActorKind::Sphere
                 | ActorKind::Cone
+                | ActorKind::Cylinder
+                | ActorKind::Torus
                 | ActorKind::Plane
                 | ActorKind::Character
                 | ActorKind::StaticMesh
         )
     }
 
+    pub fn is_directional_light(self) -> bool {
+        matches!(self, ActorKind::DirectionalLight | ActorKind::Sun)
+    }
+
+    pub fn is_point_light(self) -> bool {
+        matches!(self, ActorKind::Light | ActorKind::SpotLight | ActorKind::RectLight)
+    }
+
     pub fn is_light(self) -> bool {
+        self.is_directional_light() || self.is_point_light() || self == ActorKind::SkyLight
+    }
+
+    pub fn is_sky(self) -> bool {
         matches!(
             self,
-            ActorKind::Light | ActorKind::SpotLight | ActorKind::DirectionalLight
+            ActorKind::Sky | ActorKind::SkyLight | ActorKind::ExponentialHeightFog
         )
+    }
+
+    /// Lights sit above the grid when they are added to the scene.
+    pub fn default_height(self) -> f32 {
+        match self {
+            ActorKind::Sun => 6.0,
+            ActorKind::DirectionalLight => 6.0,
+            ActorKind::Light => 3.0,
+            ActorKind::SpotLight | ActorKind::RectLight => 3.0,
+            ActorKind::Sky => 0.0,
+            _ => 0.5,
+        }
     }
 
     pub fn is_camera(self) -> bool {
@@ -553,6 +681,15 @@ pub struct Actor {
     pub mesh: String,
     #[serde(default)]
     pub texture: String,
+    /// Light intensity. `0.0` keeps the per-kind default.
+    #[serde(default)]
+    pub intensity: f32,
+    /// Point/spot light radius in metres. `0.0` keeps the default.
+    #[serde(default)]
+    pub range: f32,
+    /// Name of the material from `Scene::materials`; empty uses the built-in shading.
+    #[serde(default)]
+    pub material: String,
 }
 
 impl Actor {
@@ -564,6 +701,38 @@ impl Actor {
             self.rotation.x.to_radians(),
             self.rotation.z.to_radians(),
         )
+    }
+
+    /// Local +Z after rotation, the direction the actor faces in the viewport.
+    pub fn forward(&self) -> Vec3 {
+        let v = self.rotation_quat() * rapier3d::glamx::Vec3::Z;
+        Vec3::from_glam(v.normalize_or_zero())
+    }
+
+    pub fn is_light(&self) -> bool {
+        self.kind.is_light()
+    }
+
+    pub fn intensity(&self) -> f32 {
+        if self.intensity > 0.0 {
+            self.intensity
+        } else if self.kind.is_directional_light() {
+            1.0
+        } else if self.kind == ActorKind::SkyLight {
+            0.6
+        } else {
+            8.0
+        }
+    }
+
+    pub fn range(&self) -> f32 {
+        if self.range > 0.0 {
+            self.range
+        } else if self.kind == ActorKind::SpotLight {
+            18.0
+        } else {
+            12.0
+        }
     }
 
     pub fn new(id: u64, name: String, kind: ActorKind) -> Self {
@@ -580,6 +749,9 @@ impl Actor {
             folder: String::new(),
             mesh: String::new(),
             texture: String::new(),
+            intensity: 0.0,
+            range: 0.0,
+            material: String::new(),
         }
     }
 }
@@ -596,6 +768,8 @@ pub struct Scene {
     pub sky: SkySettings,
     #[serde(default)]
     pub ui: UiCanvas,
+    #[serde(default = "crate::shader::default_materials")]
+    pub materials: Vec<crate::shader::Material>,
 }
 
 impl Default for Scene {
@@ -608,11 +782,56 @@ impl Default for Scene {
             animations: Vec::new(),
             sky: SkySettings::default(),
             ui: UiCanvas::default(),
+            materials: crate::shader::default_materials(),
         }
     }
 }
 
 impl Scene {
+    /// First directional light actor: the sun.
+    pub fn sun_actor(&self) -> Option<&Actor> {
+        self.actors
+            .iter()
+            .find(|actor| actor.kind.is_directional_light() && actor.visible)
+    }
+
+    /// Direction the sunlight travels, its colour and intensity.
+    /// Falls back to the Sky settings when the scene has no sun actor.
+    pub fn sun_light(&self) -> (Vec3, [u8; 3], f32) {
+        if let Some(actor) = self.sun_actor() {
+            (actor.forward(), actor.color, actor.intensity())
+        } else {
+            let direction = Vec3::new(
+                -self.sky.sun_direction.x,
+                -self.sky.sun_direction.y,
+                -self.sky.sun_direction.z,
+            );
+            (direction, self.sky.sun_color, self.sky.sun_intensity.max(0.0))
+        }
+    }
+
+    /// Direction from the scene towards the sun; the sky disc is drawn here.
+    pub fn sun_direction(&self) -> Vec3 {
+        if let Some(actor) = self.sun_actor() {
+            let forward = actor.forward();
+            Vec3::new(-forward.x, -forward.y, -forward.z)
+        } else {
+            self.sky.sun_direction
+        }
+    }
+
+    pub fn ambient_color(&self) -> [f32; 3] {
+        [
+            (self.sky.ground_color[0] as f32 * 0.55 + self.sky.horizon_color[0] as f32 * 0.20)
+                / 255.0,
+            (self.sky.ground_color[1] as f32 * 0.55 + self.sky.horizon_color[1] as f32 * 0.20)
+                / 255.0,
+            (self.sky.ground_color[2] as f32 * 0.55 + self.sky.horizon_color[2] as f32 * 0.20)
+                / 255.0,
+        ]
+    }
+
+
     pub fn starter(template: &str) -> Self {
         let mut scene = Self::default();
         scene.name = template.to_string();

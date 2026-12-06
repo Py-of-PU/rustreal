@@ -7,6 +7,7 @@ use rapier3d::prelude::*;
 use crate::assets::MeshAsset;
 use crate::icons::IconSet;
 use crate::scene::{Actor, ActorKind, Scene, SkySettings, Vec3};
+use crate::shader::{Program, ShadeCtx, V3};
 use crate::theme;
 
 /// Free-fly editor camera modeled after Godot: right mouse looks, WASD/QE fly,
@@ -325,11 +326,198 @@ fn model_matrix(actor: &Actor) -> Mat4 {
     )
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LightKind {
+    Directional,
+    Point,
+    Spot,
+}
+
+#[derive(Clone, Copy)]
+struct ShadeLight {
+    position: GVec3,
+    /// Direction the light travels; shading uses `-travel`.
+    travel: GVec3,
+    color: GVec3,
+    intensity: f32,
+    range: f32,
+    kind: LightKind,
+}
+
+struct Lighting {
+    lights: Vec<ShadeLight>,
+    ambient: GVec3,
+}
+
+impl Lighting {
+    /// Direction towards the primary light, used as `light_dir` for materials.
+    fn key_direction(&self) -> GVec3 {
+        for light in &self.lights {
+            if light.kind == LightKind::Directional {
+                let direction = -light.travel;
+                if direction.length_squared() > 1e-6 {
+                    return direction.normalize();
+                }
+            }
+        }
+        GVec3::Y
+    }
+}
+
+fn gather_lighting(scene: &Scene) -> Lighting {
+    let mut lights = Vec::new();
+    let mut has_sun = false;
+    for actor in &scene.actors {
+        if !actor.visible || !actor.is_light() {
+            continue;
+        }
+        let color = GVec3::new(
+            actor.color[0] as f32 / 255.0,
+            actor.color[1] as f32 / 255.0,
+            actor.color[2] as f32 / 255.0,
+        );
+        let intensity = actor.intensity();
+        match actor.kind {
+            ActorKind::Sun | ActorKind::DirectionalLight => {
+                has_sun = true;
+                lights.push(ShadeLight {
+                    position: GVec3::ZERO,
+                    travel: actor.forward().to_glam().normalize_or_zero(),
+                    color,
+                    intensity,
+                    range: 0.0,
+                    kind: LightKind::Directional,
+                });
+            }
+            ActorKind::SkyLight => lights.push(ShadeLight {
+                position: GVec3::ZERO,
+                travel: -GVec3::Y,
+                color,
+                intensity: intensity * 0.6,
+                range: 0.0,
+                kind: LightKind::Directional,
+            }),
+            ActorKind::SpotLight => lights.push(ShadeLight {
+                position: actor.position.to_glam(),
+                travel: actor.forward().to_glam().normalize_or_zero(),
+                color,
+                intensity,
+                range: actor.range(),
+                kind: LightKind::Spot,
+            }),
+            _ => lights.push(ShadeLight {
+                position: actor.position.to_glam(),
+                travel: GVec3::NEG_Y,
+                color,
+                intensity,
+                range: actor.range(),
+                kind: LightKind::Point,
+            }),
+        }
+    }
+    if !has_sun {
+        let (travel, color, intensity) = scene.sun_light();
+        lights.push(ShadeLight {
+            position: GVec3::ZERO,
+            travel: travel.to_glam().normalize_or_zero(),
+            color: GVec3::new(
+                color[0] as f32 / 255.0,
+                color[1] as f32 / 255.0,
+                color[2] as f32 / 255.0,
+            ),
+            intensity: intensity.max(0.0),
+            range: 0.0,
+            kind: LightKind::Directional,
+        });
+    }
+    let ambient = scene.ambient_color();
+    Lighting {
+        lights,
+        ambient: GVec3::new(ambient[0], ambient[1], ambient[2]) * 0.45,
+    }
+}
+
+fn shade_surface(
+    base: GVec3,
+    normal: GVec3,
+    centroid: GVec3,
+    lighting: &Lighting,
+    program: Option<&Program>,
+    eye: GVec3,
+    time: f32,
+    budget: &mut usize,
+) -> Color32 {
+    let normal = normal.normalize_or_zero();
+    let mut lit = lighting.ambient;
+    for light in &lighting.lights {
+        let (direction, attenuation, weight) = match light.kind {
+            LightKind::Directional => (-light.travel, 1.0, 0.95),
+            LightKind::Point => {
+                let offset = light.position - centroid;
+                let distance = offset.length().max(1e-3);
+                let attenuation =
+                    1.0 / (1.0 + (distance / light.range.max(0.1)).powi(2) * 4.0);
+                (offset / distance, attenuation, 0.9)
+            }
+            LightKind::Spot => {
+                let offset = light.position - centroid;
+                let distance = offset.length().max(1e-3);
+                let direction = offset / distance;
+                let cone = direction.dot(-light.travel).clamp(0.0, 1.0);
+                let falloff = ((cone - 0.55) / 0.45).clamp(0.0, 1.0);
+                let attenuation =
+                    1.0 / (1.0 + (distance / light.range.max(0.1)).powi(2) * 4.0);
+                (direction, attenuation, 0.9 * falloff * falloff)
+            }
+        };
+        // Two-sided diffuse: imported meshes do not always have usable winding.
+        let diffuse = normal.dot(direction).abs().clamp(0.0, 1.0);
+        lit += light.color * light.intensity * diffuse * attenuation * weight;
+    }
+    let lit = GVec3::new(lit.x.max(0.0), lit.y.max(0.0), lit.z.max(0.0));
+
+    let color = if let Some(program) = program {
+        if *budget == 0 {
+            base * lit
+        } else {
+            *budget -= 1;
+            let ctx = ShadeCtx {
+                albedo: V3([base.x, base.y, base.z]),
+                normal: V3([normal.x, normal.y, normal.z]),
+                light_dir: v3(lighting.key_direction()),
+                view_dir: v3((eye - centroid).normalize_or_zero()),
+                sun_color: V3([lit.x, lit.y, lit.z]),
+                ambient: V3([
+                    lighting.ambient.x,
+                    lighting.ambient.y,
+                    lighting.ambient.z,
+                ]),
+                world_pos: V3([centroid.x, centroid.y, centroid.z]),
+                time,
+                rough: 0.6,
+                metal: 0.0,
+            };
+            let value = program.eval(&ctx);
+            GVec3::new(value.0[0], value.0[1], value.0[2])
+        }
+    } else {
+        base * lit
+    };
+    let clamp = |value: f32| (value.clamp(0.0, 1.0) * 255.0) as u8;
+    Color32::from_rgb(clamp(color.x), clamp(color.y), clamp(color.z))
+}
+
+fn v3(value: GVec3) -> V3 {
+    V3([value.x, value.y, value.z])
+}
+
 fn shape_triangles(kind: ActorKind) -> Vec<([f32; 3], [f32; 3], [f32; 3])> {
     match kind {
         ActorKind::Cube | ActorKind::Plane | ActorKind::StaticMesh => cube_triangles(),
         ActorKind::Sphere => sphere_triangles(12, 8),
         ActorKind::Cone => cone_triangles(20),
+        ActorKind::Cylinder => cylinder_triangles(20),
+        ActorKind::Torus => torus_triangles(24, 10),
         ActorKind::Character => capsule_triangles(14, 10),
         _ => Vec::new(),
     }
@@ -435,6 +623,49 @@ fn cone_triangles(segments: usize) -> Vec<([f32; 3], [f32; 3], [f32; 3])> {
     tris
 }
 
+fn cylinder_triangles(segments: usize) -> Vec<([f32; 3], [f32; 3], [f32; 3])> {
+    let mut tris = Vec::new();
+    let (top, bottom, radius) = (0.5f32, -0.5f32, 0.5f32);
+    for i in 0..segments {
+        let a0 = std::f32::consts::TAU * i as f32 / segments as f32;
+        let a1 = std::f32::consts::TAU * (i + 1) as f32 / segments as f32;
+        let b0 = [radius * a0.cos(), bottom, radius * a0.sin()];
+        let b1 = [radius * a1.cos(), bottom, radius * a1.sin()];
+        let t0 = [radius * a0.cos(), top, radius * a0.sin()];
+        let t1 = [radius * a1.cos(), top, radius * a1.sin()];
+        tris.push((b0, t0, t1));
+        tris.push((b0, t1, b1));
+        tris.push(([0.0, top, 0.0], t1, t0));
+        tris.push(([0.0, bottom, 0.0], b0, b1));
+    }
+    tris
+}
+
+fn torus_triangles(segments: usize, sides: usize) -> Vec<([f32; 3], [f32; 3], [f32; 3])> {
+    let mut tris = Vec::new();
+    let (big, small) = (0.34f32, 0.15f32);
+    let point = |ring: usize, side: usize| -> [f32; 3] {
+        let u = std::f32::consts::TAU * ring as f32 / segments as f32;
+        let v = std::f32::consts::TAU * side as f32 / sides as f32;
+        [
+            (big + small * v.cos()) * u.cos(),
+            small * v.sin(),
+            (big + small * v.cos()) * u.sin(),
+        ]
+    };
+    for ring in 0..segments {
+        for side in 0..sides {
+            let a = point(ring, side);
+            let b = point(ring + 1, side);
+            let c = point(ring + 1, side + 1);
+            let d = point(ring, side + 1);
+            tris.push((a, b, c));
+            tris.push((a, c, d));
+        }
+    }
+    tris
+}
+
 pub struct ViewportOutput {
     pub clicked: Option<u64>,
     pub additive: bool,
@@ -451,6 +682,7 @@ pub fn draw(
     meshes: &[MeshAsset],
     selected: &[u64],
     icons: &IconSet,
+    show_forward: bool,
 ) -> ViewportOutput {
     let response = ui.interact(
         rect,
@@ -562,27 +794,42 @@ pub fn draw(
     let painter = ui.painter_at(rect);
     if scene.sky.enabled {
         draw_sky(&painter, rect, &scene.sky);
-        draw_sun(&painter, rect, &state.camera, &scene.sky);
+        let direction = scene.sun_direction();
+        let (_, color, intensity) = scene.sun_light();
+        draw_sun(&painter, rect, &state.camera, direction, color, intensity);
     } else {
         painter.rect_filled(rect, 0.0, theme::BG_VIEWPORT);
     }
     let projector = Projector::new(&state.camera, rect);
 
     if state.show_grid {
-        draw_grid(&painter, &projector);
+        draw_grid(&painter, rect, &projector, &state.camera);
     }
 
     let mut triangles: Vec<(f32, [Pos2; 3], Color32)> = Vec::new();
     let mut icons_to_draw: Vec<(Pos2, u64, &'static str, Color32)> = Vec::new();
 
-    let light_dir = GVec3::new(0.45, 0.82, 0.35).normalize();
+    let lighting = gather_lighting(scene);
+    let mut programs: HashMap<String, Option<Program>> = HashMap::new();
+    for material in &scene.materials {
+        programs.insert(material.name.clone(), material.compile().ok());
+    }
+    let eye = state.camera.eye().to_glam();
+    let time = ui.input(|input| input.time) as f32;
+    let mut shader_budget = 80_000usize;
 
     for actor in &scene.actors {
         if !actor.visible {
             continue;
         }
         let model = model_matrix(actor);
-        let base = Color32::from_rgb(actor.color[0], actor.color[1], actor.color[2]);
+        let base = GVec3::new(
+            actor.color[0] as f32 / 255.0,
+            actor.color[1] as f32 / 255.0,
+            actor.color[2] as f32 / 255.0,
+        );
+        let base_color = Color32::from_rgb(actor.color[0], actor.color[1], actor.color[2]);
+        let program = programs.get(&actor.material).and_then(|program| program.as_ref());
         let imported = if actor.mesh.is_empty() {
             None
         } else {
@@ -607,11 +854,16 @@ pub fn draw(
                 let normal = normal_matrix
                     .transform_vector3((wb - wa).cross(wc - wa))
                     .normalize_or_zero();
-                let shade = 0.35 + 0.65 * normal.dot(light_dir).abs().clamp(0.0, 1.0);
-                let color = Color32::from_rgb(
-                    (base.r() as f32 * shade) as u8,
-                    (base.g() as f32 * shade) as u8,
-                    (base.b() as f32 * shade) as u8,
+                let centroid = (wa + wb + wc) / 3.0;
+                let color = shade_surface(
+                    base,
+                    normal,
+                    centroid,
+                    &lighting,
+                    program,
+                    eye,
+                    time,
+                    &mut shader_budget,
                 );
                 let pa = projector.project(Vec3::new(wa.x, wa.y, wa.z));
                 let pb = projector.project(Vec3::new(wb.x, wb.y, wb.z));
@@ -631,11 +883,16 @@ pub fn draw(
                 let wc = model.transform_point3(GVec3::from(c));
                 let normal =
                     (normal_matrix.transform_vector3((wb - wa).cross(wc - wa))).normalize_or_zero();
-                let shade = 0.35 + 0.65 * normal.dot(light_dir).abs().clamp(0.0, 1.0);
-                let color = Color32::from_rgb(
-                    (base.r() as f32 * shade) as u8,
-                    (base.g() as f32 * shade) as u8,
-                    (base.b() as f32 * shade) as u8,
+                let centroid = (wa + wb + wc) / 3.0;
+                let color = shade_surface(
+                    base,
+                    normal,
+                    centroid,
+                    &lighting,
+                    program,
+                    eye,
+                    time,
+                    &mut shader_budget,
                 );
                 let pa = projector.project(Vec3::new(wa.x, wa.y, wa.z));
                 let pb = projector.project(Vec3::new(wb.x, wb.y, wb.z));
@@ -650,12 +907,12 @@ pub fn draw(
         }
         if state.show_icons && !actor.kind.has_mesh() && !actor.kind.is_camera() {
             if let Some((pos, _)) = projector.project(actor.position) {
-                icons_to_draw.push((pos, actor.id, actor.kind.icon(), base));
+                icons_to_draw.push((pos, actor.id, actor.kind.icon(), base_color));
             }
         }
         if let Some((pos, _)) = projector.project(actor.position) {
             if actor.kind.is_light() {
-                draw_light_gizmo(&painter, pos, Color32::from_rgb(0xE8, 0xC8, 0x6A));
+                draw_light_gizmo(&painter, pos, base_color);
             } else if actor.kind.is_camera() {
                 draw_camera_gizmo(&painter, pos, Color32::from_rgb(0xB8, 0xB8, 0xC4));
             }
@@ -705,6 +962,21 @@ pub fn draw(
     for id in selected {
         if let Some(actor) = scene.find(*id) {
             draw_selection_box(&painter, &projector, actor);
+        }
+    }
+
+    if show_forward {
+        let targets: Vec<&Actor> = if selected.is_empty() {
+            scene
+                .actors
+                .iter()
+                .filter(|actor| actor.visible)
+                .collect()
+        } else {
+            selected.iter().filter_map(|id| scene.find(*id)).collect()
+        };
+        for actor in targets {
+            draw_forward_arrow(&painter, &projector, actor);
         }
     }
 
@@ -797,8 +1069,14 @@ fn paint_gradient(painter: &Painter, rect: Rect, top: Color32, bottom: Color32) 
     painter.add(egui::Shape::mesh(mesh));
 }
 
-fn draw_sun(painter: &Painter, rect: Rect, camera: &EditorCamera, sky: &SkySettings) {
-    let direction = sky.sun_direction;
+fn draw_sun(
+    painter: &Painter,
+    rect: Rect,
+    camera: &EditorCamera,
+    direction: Vec3,
+    color: [u8; 3],
+    intensity: f32,
+) {
     let length =
         (direction.x * direction.x + direction.y * direction.y + direction.z * direction.z)
             .sqrt()
@@ -811,9 +1089,10 @@ fn draw_sun(painter: &Painter, rect: Rect, camera: &EditorCamera, sky: &SkySetti
     let projector = Projector::new(camera, rect);
     if let Some((pos, _)) = projector.project(point) {
         if rect.contains(pos) {
-            let color = Color32::from_rgb(sky.sun_color[0], sky.sun_color[1], sky.sun_color[2]);
-            painter.circle_filled(pos, 42.0, color.gamma_multiply(0.18));
-            painter.circle_filled(pos, 22.0, color.gamma_multiply(0.45));
+            let boost = (intensity / 1.0).clamp(0.0, 2.0);
+            let color = Color32::from_rgb(color[0], color[1], color[2]);
+            painter.circle_filled(pos, 42.0, color.gamma_multiply(0.18 * boost));
+            painter.circle_filled(pos, 22.0, color.gamma_multiply(0.45 * boost));
             painter.circle_filled(pos, 10.0, color);
         }
     }
@@ -826,46 +1105,125 @@ fn glam_mat3(m: Mat4) -> rapier3d::glamx::Mat3 {
     ])
 }
 
-fn draw_grid(painter: &Painter, projector: &Projector) {
-    let extent = 50;
-    for i in -extent..=extent {
-        let i = i as f32;
-        let major = (i as i32) % 5 == 0;
-        let color = if i == 0.0 {
-            Color32::from_rgb(0x3A, 0x3A, 0x44)
-        } else if major {
-            Color32::from_rgb(0x30, 0x30, 0x38)
-        } else {
-            Color32::from_rgb(0x24, 0x24, 0x2B)
-        };
-        let stroke = Stroke::new(if major { 1.2 } else { 1.0 }, color);
-        if let (Some(a), Some(b)) = (
-            projector.project(Vec3::new(i, 0.0, -extent as f32)),
-            projector.project(Vec3::new(i, 0.0, extent as f32)),
-        ) {
-            painter.line_segment([a.0, b.0], stroke);
+/// Infinite ground grid. The spacing follows the camera altitude so the grid
+/// stays readable from any distance, the grid is re-centred on the camera every
+/// frame and lines fade out before they pile up on the horizon.
+fn draw_grid(painter: &Painter, rect: Rect, projector: &Projector, camera: &EditorCamera) {
+    let eye = camera.eye();
+    let height = eye.y.abs().max(0.6);
+
+    // Pick a 1-2-5 spacing close to 0.45 × camera height.
+    let target = (height * 0.45).clamp(0.1, 100_000.0);
+    let power = 10f32.powf(target.log10().floor());
+    let mantissa = target / power;
+    let minor = if mantissa <= 1.0 {
+        1.0
+    } else if mantissa <= 2.0 {
+        2.0
+    } else if mantissa <= 5.0 {
+        5.0
+    } else {
+        10.0
+    } * power;
+    let minor = minor.max(0.05);
+    let major = minor * 10.0;
+
+    let cells = 40i32;
+    let radius = cells as f32 * minor;
+    let segments = 16usize;
+    let fade_start = radius * 0.15;
+
+    let alpha_at = |point: GVec3, max_alpha: f32| -> f32 {
+        let distance = (point - eye.to_glam()).length();
+        let t = ((distance - fade_start) / (radius - fade_start)).clamp(0.0, 1.0);
+        (1.0 - t).powf(1.7) * max_alpha
+    };
+
+    let minor_color = Color32::from_rgb(0x26, 0x26, 0x2E);
+    let major_color = Color32::from_rgb(0x33, 0x33, 0x3C);
+
+    let base_x = (eye.x / minor).floor() * minor;
+    let base_z = (eye.z / minor).floor() * minor;
+
+    for line in -cells..=cells {
+        let offset = line as f32 * minor;
+        let z = base_z + offset;
+        let x = base_x + offset;
+        let z_major = ((z / major).round() * major - z).abs() < minor * 0.01;
+        let x_major = ((x / major).round() * major - x).abs() < minor * 0.01;
+
+        // Lines parallel to X (constant Z).
+        let is_major = z_major;
+        let color = if is_major { major_color } else { minor_color };
+        let width = if is_major { 1.3 } else { 1.0 };
+        let alpha = if is_major { 0.9 } else { 0.65 };
+        let mut previous: Option<Pos2> = None;
+        for step in 0..=segments {
+            let t = step as f32 / segments as f32;
+            let world_x = eye.x - radius + radius * 2.0 * t;
+            let point = GVec3::new(world_x, 0.0, z);
+            let projected = projector.project(Vec3::new(point.x, point.y, point.z));
+            if let (Some(previous), Some(current)) = (previous, projected.map(|p| p.0)) {
+                let fade = alpha_at(point, alpha);
+                if fade > 0.02 && previous.distance(current) > 1.2 {
+                    painter.line_segment(
+                        [previous, current],
+                        Stroke::new(width, color.linear_multiply(fade)),
+                    );
+                }
+            }
+            previous = projected.map(|p| p.0);
         }
-        if let (Some(a), Some(b)) = (
-            projector.project(Vec3::new(-extent as f32, 0.0, i)),
-            projector.project(Vec3::new(extent as f32, 0.0, i)),
-        ) {
-            painter.line_segment([a.0, b.0], stroke);
+
+        // Lines parallel to Z (constant X).
+        let is_major = x_major;
+        let color = if is_major { major_color } else { minor_color };
+        let width = if is_major { 1.3 } else { 1.0 };
+        let alpha = if is_major { 0.9 } else { 0.65 };
+        let mut previous: Option<Pos2> = None;
+        for step in 0..=segments {
+            let t = step as f32 / segments as f32;
+            let world_z = eye.z - radius + radius * 2.0 * t;
+            let point = GVec3::new(x, 0.0, world_z);
+            let projected = projector.project(Vec3::new(point.x, point.y, point.z));
+            if let (Some(previous), Some(current)) = (previous, projected.map(|p| p.0)) {
+                let fade = alpha_at(point, alpha);
+                if fade > 0.02 && previous.distance(current) > 1.2 {
+                    painter.line_segment(
+                        [previous, current],
+                        Stroke::new(width, color.linear_multiply(fade)),
+                    );
+                }
+            }
+            previous = projected.map(|p| p.0);
         }
     }
-    if let (Some(origin), Some(x), Some(z)) = (
-        projector.project(Vec3::new(0.0, 0.001, 0.0)),
-        projector.project(Vec3::new(50.0, 0.001, 0.0)),
-        projector.project(Vec3::new(0.0, 0.001, 50.0)),
-    ) {
-        painter.line_segment(
-            [origin.0, x.0],
-            Stroke::new(1.4, Color32::from_rgb(0x8A, 0x3A, 0x3A)),
-        );
-        painter.line_segment(
-            [origin.0, z.0],
-            Stroke::new(1.4, Color32::from_rgb(0x3A, 0x5A, 0x9A)),
-        );
+
+    // World axes, drawn on top of the regular lines.
+    for (axis, color) in [
+        (GVec3::X, Color32::from_rgb(0xE0, 0x4A, 0x4A)),
+        (GVec3::Z, Color32::from_rgb(0x4A, 0x7A, 0xE0)),
+    ] {
+        let mut previous: Option<Pos2> = None;
+        for step in 0..=segments {
+            let t = step as f32 / segments as f32;
+            let along = -radius + radius * 2.0 * t;
+            let point = GVec3::new(axis.x * along, 0.002, axis.z * along);
+            let projected = projector.project(Vec3::new(point.x, point.y, point.z));
+            if let (Some(previous), Some(current)) = (previous, projected.map(|p| p.0)) {
+                let fade = alpha_at(point, 0.85);
+                if fade > 0.02 {
+                    painter.line_segment(
+                        [previous, current],
+                        Stroke::new(1.6, color.linear_multiply(fade)),
+                    );
+                }
+            }
+            previous = projected.map(|p| p.0);
+        }
     }
+
+    let _ = rect;
 }
 
 fn draw_selection_box(painter: &Painter, projector: &Projector, actor: &Actor) {
@@ -918,6 +1276,65 @@ fn draw_selection_ring(painter: &Painter, pos: Pos2, radius: f32, color: Color32
         3.0,
         Stroke::new(1.0, color.gamma_multiply(0.7)),
         egui::StrokeKind::Outside,
+    );
+}
+
+/// Shows where an actor points: a world-space arrow along its local forward
+/// axis, the pitch line and the label. Drawn while `G` is held.
+fn draw_forward_arrow(painter: &Painter, projector: &Projector, actor: &Actor) {
+    let forward = actor.forward();
+    if forward.x.abs() + forward.y.abs() + forward.z.abs() < 0.001 {
+        return;
+    }
+    let scale = actor.scale.x.abs().max(actor.scale.y.abs()).max(actor.scale.z.abs());
+    let length = (2.0 * scale).clamp(1.0, 8.0);
+    let start = GVec3::new(
+        actor.position.x,
+        actor.position.y,
+        actor.position.z,
+    );
+    let tip = start + forward.to_glam() * length;
+
+    let Some((a, _)) = projector.project(Vec3::new(start.x, start.y, start.z)) else {
+        return;
+    };
+    let Some((b, _)) = projector.project(Vec3::new(tip.x, tip.y, tip.z)) else {
+        return;
+    };
+    let delta = b - a;
+    if delta.length() < 2.0 {
+        return;
+    }
+    let direction = delta.normalized();
+    let normal = Vec2::new(-direction.y, direction.x);
+    let color = if actor.kind.is_light() {
+        Color32::from_rgb(0xFF, 0xD8, 0x6A)
+    } else if actor.kind.is_camera() {
+        Color32::from_rgb(0xA8, 0xD8, 0xFF)
+    } else {
+        Color32::from_rgb(0x5A, 0xD8, 0x8A)
+    };
+
+    painter.line_segment([a, b], Stroke::new(2.0, color));
+    painter.add(egui::Shape::convex_polygon(
+        vec![
+            b,
+            b - direction * 11.0 + normal * 5.5,
+            b - direction * 11.0 - normal * 5.5,
+        ],
+        color,
+        Stroke::NONE,
+    ));
+    painter.circle_filled(a, 3.0, color);
+    painter.text(
+        b + Vec2::new(6.0, 4.0),
+        egui::Align2::LEFT_TOP,
+        format!(
+            "{}  yaw {:.0}°  pitch {:.0}°",
+            actor.name, actor.rotation.y, actor.rotation.x
+        ),
+        egui::FontId::proportional(10.0),
+        color,
     );
 }
 
